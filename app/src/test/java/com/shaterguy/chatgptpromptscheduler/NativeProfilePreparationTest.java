@@ -126,6 +126,40 @@ public final class NativeProfilePreparationTest {
             """);
     }
 
+    @Test public void currentHomePreloadsFindTheRuntimeOnTheFirstAttempt() throws Exception {
+        String paths;
+        try (var input = getClass().getResourceAsStream("/chatgpt-modulepreloads-20261201.txt")) {
+            assertNotNull(input);
+            paths = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        String script = NativeProfilePreparationScript.build(chatProfile(), "current-home", System.currentTimeMillis() + 90_000L);
+        run(ENV + browserBoundary() + "const paths=" + RequestProfileScript.jsQuote(paths)
+                + ",script=" + RequestProfileScript.jsQuote(script) + ";" + """
+            (async()=>{
+              const folder='/cdn/assets/startup-v2/optimized/assets/';
+              const runtime=folder+'633146.eea36c6a12.js';
+              const pageScripts=document.querySelectorAll;
+              const distractors=['https://example.org'+runtime,location.origin+'/outside/633146.0000.js',
+                location.origin+folder+'other.css','https://other@chatgpt.com'+runtime];
+              const urls=distractors.concat(paths.trim().split(/\\s+/).map(path=>location.origin+path));
+              document.querySelectorAll=selector=>selector.includes('script[src]')
+                ?urls.map(href=>({href})):pageScripts(selector);
+              performance.getEntriesByType=()=>[];
+              const imports=[];
+              global.importModule=async url=>{imports.push(url);return {__webpack_require__:nativeRequire};};
+              const poll=()=>JSON.parse(eval(script));
+              assert.equal(poll().status,'RETRY');
+              await new Promise(resolve=>setImmediate(resolve));
+              const done=poll();
+              assert.equal(done.status,'PREPARED');
+              assert.equal(done.diagnostics.discovery.assetCount,29);
+              assert.equal(done.diagnostics.discovery.attempt,1);
+              assert.deepEqual(imports,[location.origin+runtime]);
+              assert.equal(done.diagnostics.receipt.serverAcknowledged,true);
+            })().catch(e=>{console.error(e);process.exitCode=1;});
+            """);
+    }
+
     @Test public void delayedRuntimePreservesTheRequestedProfileAndPatchesOnce() throws Exception {
         String script = NativeProfilePreparationScript.build(chatProfile(), "delayed", 90_000L);
         run(ENV + browserBoundary() + "const script=" + RequestProfileScript.jsQuote(script) + ";" + """

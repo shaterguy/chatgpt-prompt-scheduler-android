@@ -217,7 +217,12 @@ final class NativeProfilePreparationScript {
                   const fail=(code)=>{const e=new Error(code);e.phase=trace.phase;e.diagnostics=trace;throw e;};
                   const origin=ctx.location.origin;
                   if(origin!=='https://chatgpt.com')fail('CHATGPT_ORIGIN_REQUIRED');
-                  const valid=x=>{try{const u=new URL(x,ctx.location.href);return u.origin===origin&&/^\\/cdn\\/assets\\/[^/]+\\.js$/.test(u.pathname);}catch{return false;}};
+                  const valid=x=>{
+                    try{
+                      const u=new URL(x,ctx.location.href);
+                      return u.origin===origin&&!u.username&&!u.password&&/^\\/cdn\\/assets\\/(?:[A-Za-z0-9_-]+\\/)*[A-Za-z0-9_.-]+\\.js$/.test(u.pathname);
+                    }catch{return false;}
+                  };
                   const assets=[...new Set([...ctx.document.querySelectorAll('script[src],link[rel="modulepreload"][href]')].map(e=>e.src||e.href).concat(ctx.performance.getEntriesByType('resource').map(e=>e.name)))].filter(valid).map(x=>new URL(x,ctx.location.href).href);
                   const discovery=state.discovery;
                   discovery.assetCount=assets.length;

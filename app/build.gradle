@@ -10,8 +10,8 @@ android {
         applicationId 'com.shaterguy.chatgptpromptscheduler.dev'
         minSdk 26
         targetSdk 36
-        versionCode 6002014
-        versionName '0.6.2-dev14'
+        versionCode 6002015
+        versionName '0.6.2-dev15'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
