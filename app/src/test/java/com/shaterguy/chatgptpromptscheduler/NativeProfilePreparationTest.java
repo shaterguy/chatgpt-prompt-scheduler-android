@@ -108,7 +108,7 @@ public final class NativeProfilePreparationTest {
     @Test public void preparationPollingPatchesOnceAndKeepsCompletedReceipt() throws Exception {
         TargetProfile p = chatProfile();
         // Official CDN modules cannot load in Node; provide their API boundary, keeping the full polling script.
-        String prepare = NativeProfilePreparationScript.build(p,"run-fixture")
+        String prepare = NativeProfilePreparationScript.build(p,"run-fixture", System.currentTimeMillis() + 90_000L)
                 .replace("await import(runtime)", "await Promise.resolve({__webpack_require__:nativeRequire})");
         run(ENV + browserBoundary() + "const prepare=" + RequestProfileScript.jsQuote(prepare) + ";" + """
             (async()=>{
@@ -126,8 +126,77 @@ public final class NativeProfilePreparationTest {
             """);
     }
 
+    @Test public void delayedRuntimePreservesTheRequestedProfileAndPatchesOnce() throws Exception {
+        String script = NativeProfilePreparationScript.build(chatProfile(), "delayed", 90_000L);
+        run(ENV + browserBoundary() + "const script=" + RequestProfileScript.jsQuote(script) + ";" + """
+            (async()=>{
+              let now=1000, releasePatch;
+              Date.now=()=>now;
+              const base='https://chatgpt.com/cdn/assets/';
+              const files=Array.from({length:48},(_,i)=>({name:base+i+'.js'}));
+              performance.getEntriesByType=()=>files;
+              const reads=[];
+              global.fetch=async url=>{
+                reads.push(url);
+                return {ok:true,status:200,text:async()=>url.includes('late.js')
+                  ?'export { __webpack_require__ }':'export {}'};
+              };
+              global.importModule=async()=>({__webpack_require__:nativeRequire});
+              const patches=[];
+              env.api.safePatch=async(path,args)=>{
+                patches.push(args.parameters.query);
+                await new Promise(resolve=>releasePatch=resolve);
+                return {success:true};
+              };
+              const poll=()=>JSON.parse(eval(script)),tick=()=>new Promise(r=>setImmediate(r));
+              assert.equal(poll().status,'RETRY');
+              await tick();
+              const miss=poll();
+              assert.match(miss.detail,/RUNTIME_NOT_FOUND/);
+              assert.equal(miss.diagnostics.discovery.checkedFiles.length,48);
+              assert.equal(miss.diagnostics.discovery.checkedFiles[0].path,'/cdn/assets/0.js');
+              assert.equal(patches.length,0);
+              files.push({name:base+'late.js?private=omit'});
+              now+=5000;
+              assert.equal(poll().status,'RETRY');
+              await tick();
+              for(let i=0;i<8;i++)assert.equal(poll().status,'RETRY');
+              assert.equal(reads.length,49);
+              assert.deepEqual(patches,[{model_slug:'fixture-model',thinking_effort:'extended'}]);
+              releasePatch();await tick();
+              for(let i=0;i<8;i++){
+                const done=poll();
+                assert.equal(done.status,'PREPARED');
+                assert.equal(done.diagnostics.receipt.serverAcknowledged,true);
+                assert.equal(done.diagnostics.discovery.runtimePath,'/cdn/assets/late.js');
+                assert.ok(!JSON.stringify(done.diagnostics).includes('private=omit'));
+              }
+              assert.equal(patches.length,1);
+            })().catch(e=>{console.error(e);process.exitCode=1;});
+            """);
+    }
+
+    @Test public void lateDiscoveryCannotWriteSettingsAfterTheRunDeadline() throws Exception {
+        String script = NativeProfilePreparationScript.build(chatProfile(), "deadline", 90_000L);
+        run(ENV + browserBoundary() + "const script=" + RequestProfileScript.jsQuote(script) + ";" + """
+            (async()=>{
+              let now=2000, releaseImport, imports=0;
+              Date.now=()=>now;
+              global.importModule=()=>{imports++;return new Promise(resolve=>releaseImport=resolve);};
+              const poll=()=>JSON.parse(eval(script));
+              assert.equal(poll().status,'RETRY');
+              now=90_000;
+              releaseImport({__webpack_require__:nativeRequire});
+              await new Promise(resolve=>setImmediate(resolve));
+              for(let i=0;i<5;i++)assert.equal(poll().status,'RETRY');
+              assert.equal(imports,1);
+              assert.equal(events.length,0);
+            })().catch(e=>{console.error(e);process.exitCode=1;});
+            """);
+    }
+
     @Test public void priorSendMarkerSkipsAllPreferenceWrites() throws Exception {
-        String script=NativeProfilePreparationScript.build(chatProfile(),"run-fixture");
+        String script=NativeProfilePreparationScript.build(chatProfile(),"run-fixture", System.currentTimeMillis() + 90_000L);
         run(ENV + browserBoundary() + "const script=" + RequestProfileScript.jsQuote(script) + ";" + """
             window['chatgpt-prompt-scheduler:submit:run-fixture']='already-clicked';
             assert.equal(JSON.parse(eval(script)).status,'SUBMITTED');
@@ -136,7 +205,7 @@ public final class NativeProfilePreparationTest {
     }
 
     @Test public void readyComposerPreparesWhileDocumentIsStillInteractive() throws Exception {
-        String prepare=NativeProfilePreparationScript.build(chatProfile(),"run-interactive")
+        String prepare=NativeProfilePreparationScript.build(chatProfile(),"run-interactive", System.currentTimeMillis() + 90_000L)
                 .replace("await import(runtime)","await Promise.resolve({__webpack_require__:nativeRequire})");
         run(ENV + browserBoundary() + "const prepare=" + RequestProfileScript.jsQuote(prepare) + ";" + """
             (async()=>{
@@ -178,7 +247,7 @@ public final class NativeProfilePreparationTest {
     }
 
     @Test public void failedPreparationKeepsOnePatchAndExposesActualPhaseOnPolling() throws Exception {
-        String prepare=NativeProfilePreparationScript.build(chatProfile(),"run-failure")
+        String prepare=NativeProfilePreparationScript.build(chatProfile(),"run-failure", System.currentTimeMillis() + 90_000L)
                 .replace("await import(runtime)","await Promise.resolve({__webpack_require__:nativeRequire})");
         run(ENV + browserBoundary() + "const prepare=" + RequestProfileScript.jsQuote(prepare) + ";" + """
             (async()=>{

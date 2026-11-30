@@ -76,6 +76,7 @@ public final class ExecutionService extends Service {
     private String projectDisplayName = "";
     private String lastObservedUrl = "";
     private String lastRetryDetail = "";
+    private String lastPreferencePoll = "";
     private String verifiedConversationUrl = "";
     private final SubmissionRouteConfirmation submittedRouteConfirmation = new SubmissionRouteConfirmation();
     private JSONArray traceEvents = new JSONArray();
@@ -251,6 +252,7 @@ public final class ExecutionService extends Service {
         stepInFlight = false;
         lastObservedUrl = "";
         lastRetryDetail = "";
+        lastPreferencePoll = "";
         stampedPrompt = TimestampUtil.prefix(startedAt, currentSchedule.prompt);
         trace("RUN_STARTED", object("timeoutSeconds", Math.max(1L, (deadline - startedAt) / 1000L)));
         acquireWakeLock();
@@ -649,7 +651,7 @@ public final class ExecutionService extends Service {
                 "windowAttached", activeWebView.isAttachedToWindow(), "viewFocused", activeWebView.isFocused(),
                 "windowFocused", activeWebView.hasWindowFocus()));
         String script = preferenceStep
-                ? NativeProfilePreparationScript.build(currentRequestProfile, currentItem.optString("runId"))
+                ? NativeProfilePreparationScript.build(currentRequestProfile, currentItem.optString("runId"), deadline)
                 : projectDirectoryStep
                 ? ProjectDirectoryNavigationScript.build(currentSchedule.targetUrl, projectCandidateIndex)
                 : (submitted
@@ -673,8 +675,11 @@ public final class ExecutionService extends Service {
         JSONObject result = parseObject(raw);
         String status = result.optString("status", "SCRIPT_RESULT_INVALID");
         String detail = result.optString("detail", "");
-        trace("NATIVE_PREFERENCE_RESULT", object("status", status, "detail", detail,
-                "diagnostics", result.optJSONObject("diagnostics")));
+        if (!"RETRY".equals(status) || !raw.equals(lastPreferencePoll)) {
+            trace("NATIVE_PREFERENCE_RESULT", object("status", status, "detail", detail,
+                    "diagnostics", result.optJSONObject("diagnostics")));
+        }
+        lastPreferencePoll = "RETRY".equals(status) ? raw : "";
         switch (status) {
             case "PREPARED" -> {
                 nativeProfilePrepared = true;

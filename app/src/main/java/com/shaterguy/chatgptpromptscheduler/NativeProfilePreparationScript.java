@@ -37,9 +37,9 @@ final class NativeProfilePreparationScript {
         return runId + "|" + profileJson(target);
     }
 
-    /** evaluateJavascript does not await Promises: start once, then poll the same document state. */
-    static String build(RequestProfileEngine.TargetProfile target, String runId) {
-        return "(()=>{const profile=" + profileJson(target) + ",key=" + q(key(target, runId))
+    /** Poll the active attempt; only discovery may restart before a preference write. */
+    static String build(RequestProfileEngine.TargetProfile target, String runId, long deadlineMillis) {
+        return "(()=>{const deadline=" + deadlineMillis + ",profile=" + profileJson(target) + ",key=" + q(key(target, runId))
                 + ",phase=\"prepare\",markerKey=" + q("chatgpt-prompt-scheduler:submit:" + runId) + ";"
                 + """
                   const result=(status,detail='',diagnostics={})=>JSON.stringify({status,detail,url:location.href,diagnostics});
@@ -48,31 +48,45 @@ final class NativeProfilePreparationScript {
                   if(marker)return result('SUBMITTED','동일 실행의 전송 클릭 기록을 확인했습니다.');
                   if(/^\\/auth\\/(?:login|signup|signin)(?:\\/|$)/.test(location.pathname))return result('AUTH_REQUIRED','ChatGPT 로그인이 필요합니다.');
                   const prior=window.__chatgptPromptSchedulerNativeProfile;
-                  if(prior&&prior.key===key&&prior.phase===phase)return result(prior.status,prior.detail,{receipt:prior.receipt||null,error:prior.error||null});
+                  const sameRun=prior&&prior.key===key&&prior.phase===phase;
+                  const report=s=>result(s.status,s.detail,{receipt:s.receipt,error:s.error||null,
+                    discovery:{...s.discovery,checkedFiles:[...s.files.values()]}});
+                  // Polling must not restart an in-flight discovery or repeat a preference write.
+                  if(sameRun&&(!prior.retryAt||Date.now()<prior.retryAt||Date.now()>=deadline))return report(prior);
+                  if(Date.now()>=deadline)return result('RETRY','모델 설정 준비 제한시간 도달');
                   const composer=[...document.querySelectorAll('#prompt-textarea,textarea[data-testid="prompt-textarea"],[contenteditable="true"][data-lexical-editor="true"],main form [contenteditable="true"]')].find(e=>e.isConnected&&e.offsetParent!==null);
                   if(!composer){
                     const auth=[...document.querySelectorAll('a[href],button')].some(e=>e.offsetParent!==null&&/^(?:log in|sign in|sign up|로그인|회원가입)$/i.test(String(e.innerText||e.textContent||'').trim()));
                     return result(auth?'AUTH_REQUIRED':'RETRY',auth?'ChatGPT 로그인이 필요합니다.':'입력창 대기');
                   }
-                  const state={key,phase,status:'RETRY',detail:'모델·추론 설정 준비 중',receipt:null};
+                  const state=sameRun?prior:{key,phase,status:'RETRY',detail:'모델·추론 설정 준비 중',receipt:null,
+                    attempts:0,files:new Map(),inspected:new Map(),dependencies:new Set(),failedAt:new Map()};
+                  state.retryAt=0;
+                  state.discovery={attempt:++state.attempts,assetCount:0,previouslyChecked:state.inspected.size};
                   window.__chatgptPromptSchedulerNativeProfile=state;
                 """
                 + preferenceFunction() + environmentFunction() + failureCaptureFunction()
                 + """
                   (async()=>{
-                    const env=await nativeEnvironment();
+                    const env=await resolveNativeEnvironment(window,state,deadline);
+                    if(Date.now()>=deadline||window.__chatgptPromptSchedulerNativeProfile!==state)return;
                     state.receipt=await applyPreference(env,profile);
                     state.status='PREPARED';state.detail='모델·추론 설정 저장 완료';
                   })().catch(e=>{
-                    state.status='NATIVE_PREFERENCE_FAILED';
                     const code=String(e?.message||'');
+                    if(e.phase==='runtime-discovery'&&code==='RUNTIME_NOT_FOUND'){
+                      state.detail='모델 설정 파일 탐색 대기 (RUNTIME_NOT_FOUND, '+state.attempts+'회)';
+                      state.retryAt=Date.now()+Math.min(5000,1000*state.attempts);
+                      return;
+                    }
+                    state.status='NATIVE_PREFERENCE_FAILED';
                     state.receipt=e.receipt||null;
                     const archive=archiveNativePreferenceFailure(e);
                     state.error={phase:e.phase||'runtime-discovery',status:typeof e.status==='number'?e.status:null,message:code.replace(/Bearer\\s+[^\\s]+/gi,'Bearer [redacted]').replace(/([?&](?:token|key|code|auth)[^=]*=)[^&\\s]+/gi,'$1[redacted]').slice(0,300),
                       responseKind:e.diagnosticKind||null,responseKeys:e.diagnosticKeys||[],responseId:archive.id||null,captureState:archive.state};
                     state.detail='모델·추론 설정 실패 ['+state.error.phase+']: '+state.error.message;
                   });
-                  return result(state.status,state.detail,{receipt:state.receipt});
+                  return report(state);
                 })()
                 """;
     }
@@ -198,57 +212,59 @@ final class NativeProfilePreparationScript {
     private static String environmentFunction() {
         return """
                 // Self-contained so the exact adapter can also be embedded in Android WebView.
-                async function resolveNativeEnvironment(ctx=window){
+                async function resolveNativeEnvironment(ctx,state,deadline){
                   const trace={adapterVersion:'0.1.0-dev9',phase:'assets',modules:{},sources:[],changes:[]};
                   const fail=(code)=>{const e=new Error(code);e.phase=trace.phase;e.diagnostics=trace;throw e;};
                   const origin=ctx.location.origin;
                   if(origin!=='https://chatgpt.com')fail('CHATGPT_ORIGIN_REQUIRED');
                   const valid=x=>{try{const u=new URL(x,ctx.location.href);return u.origin===origin&&/^\\/cdn\\/assets\\/[^/]+\\.js$/.test(u.pathname);}catch{return false;}};
                   const assets=[...new Set([...ctx.document.querySelectorAll('script[src],link[rel="modulepreload"][href]')].map(e=>e.src||e.href).concat(ctx.performance.getEntriesByType('resource').map(e=>e.name)))].filter(valid).map(x=>new URL(x,ctx.location.href).href);
-                  trace.assetCount=assets.length;
-                  const cached=new Map();
-                  const source=async url=>{
-                    if(cached.has(url))return cached.get(url);
-                    const r=await ctx.fetch(url,{credentials:'same-origin',signal:AbortSignal.timeout(10000)});
-                    if(!r.ok)throw Error('ASSET_HTTP_'+r.status);
-                    const s=await r.text();if(s.length>8000000)throw Error('ASSET_TOO_LARGE');
-                    cached.set(url,s);return s;
-                  };
-                  let runtime=assets.find(x=>/\\/633146\\.[a-f0-9]+\\.js$/.test(new URL(x).pathname));
+                  const discovery=state.discovery;
+                  discovery.assetCount=assets.length;
                   trace.phase='runtime-discovery';
-                  if(!runtime){
-                    for(const candidate of assets.slice(0,48)){
+                  // Keep only paths and outcomes across passes. Bundle source text is transient.
+                  const pending=(urls,limit,collectDependencies)=>[...urls]
+                    .filter(url=>(!state.inspected.has(url)||(collectDependencies&&!state.inspected.get(url)))&&state.failedAt.get(url)!==discovery.attempt)
+                    .sort((a,b)=>(state.failedAt.get(a)||0)-(state.failedAt.get(b)||0)).slice(0,limit);
+                  async function scan(urls,limit,collectDependencies){
+                    for(const url of pending(urls,limit,collectDependencies)){
+                      const remaining=deadline-Date.now();
+                      if(remaining<=0)break;
+                      const file={path:new URL(url).pathname};
+                      state.files.set(file.path,file);
                       try{
-                        const s=await source(candidate),m=s.match(/import\\s*\\{[^}]*\\b__webpack_require__\\b[^}]*\\}\\s*from\\s*["']([^"']+)["']/);
-                        if(m&&valid(new URL(m[1],candidate).href)){runtime=new URL(m[1],candidate).href;break;}
-                        if(/export\\s*\\{[^}]*\\b__webpack_require__\\b/.test(s)){runtime=candidate;break;}
-                      }catch(e){trace.sources.push({asset:new URL(candidate).pathname,error:String(e.message).slice(0,100)});}
-                    }
-                  }
-                  if(!runtime){
-                    // An early-loaded chunk may only reference another chunk which imports the
-                    // runtime. Follow actual same-origin asset imports, never a guessed hash.
-                    const dependencies=[];
-                    for(const [url,s] of cached){
-                      for(const match of s.matchAll(/(?:from\\s*|import\\s*)["']([^"']+\\.js)["']/g)){
-                        const dep=new URL(match[1],url).href;
-                        if(valid(dep)&&!cached.has(dep)&&!dependencies.includes(dep))dependencies.push(dep);
+                        const response=await ctx.fetch(url,{credentials:'same-origin',signal:AbortSignal.timeout(Math.min(10000,remaining))});
+                        file.http=response.status;
+                        if(!response.ok)throw Error('ASSET_HTTP_'+response.status);
+                        const s=await response.text();
+                        if(s.length>8000000)throw Error('ASSET_TOO_LARGE');
+                        const m=s.match(/import\\s*\\{[^}]*\\b__webpack_require__\\b[^}]*\\}\\s*from\\s*["']([^"']+)["']/);
+                        if(m&&valid(new URL(m[1],url).href))return new URL(m[1],url).href;
+                        if(/export\\s*\\{[^}]*\\b__webpack_require__\\b/.test(s))return url;
+                        if(collectDependencies){
+                          for(const match of s.matchAll(/(?:from\\s*|import\\s*)["']([^"']+\\.js)["']/g)){
+                            const dep=new URL(match[1],url).href;
+                            if(valid(dep))state.dependencies.add(dep);
+                          }
+                        }
+                        state.inspected.set(url,collectDependencies);
+                        state.failedAt.delete(url);
+                      }catch(e){
+                        file.error=String(e.name||'Error');
+                        state.failedAt.set(url,discovery.attempt);
                       }
                     }
-                    for(const candidate of dependencies.slice(0,24)){
-                      try{
-                        const s=await source(candidate),m=s.match(/import\\s*\\{[^}]*\\b__webpack_require__\\b[^}]*\\}\\s*from\\s*["']([^"']+)["']/);
-                        if(m&&valid(new URL(m[1],candidate).href)){runtime=new URL(m[1],candidate).href;break;}
-                        if(/export\\s*\\{[^}]*\\b__webpack_require__\\b/.test(s)){runtime=candidate;break;}
-                      }catch(e){trace.sources.push({asset:new URL(candidate).pathname,error:String(e.message).slice(0,100)});}
-                    }
-                    trace.dependencyAssetCount=dependencies.length;
+                    return null;
                   }
+                  let runtime=assets.find(x=>/\\/633146\\.[a-f0-9]+\\.js$/.test(new URL(x).pathname));
+                  if(!runtime)runtime=await scan(assets,48,true);
+                  if(!runtime)runtime=await scan(state.dependencies,24,false);
+                  discovery.dependencyCount=state.dependencies.size;
                   if(!runtime){
-                    trace.scannedAssetCount=cached.size;
                     const challenge=ctx.document.querySelector?.('#challenge-running,#challenge-form,script[src*="challenges.cloudflare.com"]');
                     fail(challenge?'CHATGPT_VERIFICATION_PAGE':'RUNTIME_NOT_FOUND');
                   }
+                  discovery.runtimePath=new URL(runtime).pathname;
                   trace.runtime=new URL(runtime).pathname;
                   const imported=ctx.importModule?await ctx.importModule(runtime):await import(runtime);
                   const req=imported.__webpack_require__;
@@ -289,7 +305,6 @@ final class NativeProfilePreparationScript {
                   return {origin,api,atoms:resolved.atoms,cookie:resolved.cookie,flush:resolved.flush.flushBrowserHostStorageWrites,diagnostics:trace};
                 }
 
-                async function nativeEnvironment(){return resolveNativeEnvironment();}
                 """;
     }
 
