@@ -18,6 +18,7 @@ public final class NativeProfilePreparationTest {
           flush:async()=>events.push('durable'),
           api:{safePatch:async(path,args)=>{events.push({path,query:args.parameters.query});return {success:!reject};},
             safeGet:async()=>{throw Error('Unexpected preference readback');}}};
+        env.atoms.write=env.atoms.u;
         """;
 
     @Test public void profileUsesCanonicalOperationsRatherThanDisplayAliases() {
@@ -122,6 +123,80 @@ public final class NativeProfilePreparationTest {
               assert.equal(poll(prepare).status,'PREPARED');assert.equal(patchCount,1);
               for(let i=0;i<10;i++)assert.equal(poll(prepare).status,'PREPARED');
               assert.equal(patchCount,1);
+            })().catch(e=>{console.error(e);process.exitCode=1;});
+            """);
+    }
+
+    @Test public void decemberWriterShiftPreservesChatAndWorkWithoutCallingRecordUpdater() throws Exception {
+        for (Mode mode : List.of(Mode.CHAT, Mode.WORK)) {
+            TargetProfile profile = new TargetProfile(mode, "", "gpt-6.2.extra-high", List.of(
+                    Operation.set("model","gpt-6-2-thinking"), Operation.set("thinking_effort","max"),
+                    Operation.remove("conversation_origin"), Operation.remove("service_tier")));
+            String script = NativeProfilePreparationScript.build(profile,"writer-shift",System.currentTimeMillis()+90_000L);
+            run(ENV + browserBoundary() + "const script=" + RequestProfileScript.jsQuote(script)
+                    + ",work=" + (mode == Mode.WORK) + ";" + """
+                (async()=>{
+                  // Dec 14: u now updates records. Only v accepts the full selection.
+                  let records=0;
+                  env.atoms.w=env.atoms.v;
+                  env.atoms.v=env.atoms.u;
+                  env.atoms.u=function(e,t){records++;return Object.keys(t.entries)};
+                  nativeRequire.m.Nwp9=function(e,t,n){var s=n("kpIY");
+                    return (e,l,n)=>n?.publishDelayMs==null?s.v(e,l):s.w(e,l,n.publishDelayMs)};
+                  global.importModule=async()=>({__webpack_require__:nativeRequire});
+                  const poll=()=>JSON.parse(eval(script));
+                  assert.equal(poll().status,'RETRY');
+                  await new Promise(resolve=>setImmediate(resolve));
+                  const done=poll();
+                  assert.equal(done.status,'PREPARED',done.detail);
+                  assert.equal(done.diagnostics.receipt.serverAcknowledged,true);
+                  assert.equal(poll().status,'PREPARED');
+                  assert.equal(done.diagnostics.receipt.atomWriter,'v');
+                  assert.equal(records,0);
+                  const selection={slug:'gpt-6-2-thinking',thinkingEffort:'max'};
+                  assert.deepEqual([...atoms],work?[
+                    ['chatgpt-last-selected-tpp-model-v1',selection],
+                    ['chatgpt-work-model-picker-selection-mode-v1','model']
+                  ]:[
+                    ['chatgpt-last-selected-model-v1',selection],
+                    ['chatgpt-last-selected-home-model-v1',selection]
+                  ]);
+                  assert.equal(cookies.get('codex_composer_mode'),work?'work':'chat');
+                  assert.deepEqual(events,[{
+                    path:work?'/settings/user_tpp_last_used_model_config':'/settings/user_last_used_model_config',
+                    query:{model_slug:selection.slug,thinking_effort:selection.thinkingEffort}
+                  },'publish','durable']);
+                })().catch(e=>{console.error(e);process.exitCode=1;});
+                """);
+        }
+    }
+
+    @Test public void unverifiedAtomWriterStopsBeforeAnyPreferenceChange() throws Exception {
+        String script=NativeProfilePreparationScript.build(chatProfile(),"unknown-writer",System.currentTimeMillis()+90_000L);
+        run(ENV + browserBoundary() + "const script=" + RequestProfileScript.jsQuote(script) + ";" + """
+            (async()=>{
+              global.importModule=async()=>({__webpack_require__:nativeRequire});
+              env.atoms.w=env.atoms.v;
+              env.atoms.v=env.atoms.u;
+              env.atoms.r=function(e,t){return Object.keys(t.entries)};
+              for(const factory of [
+                function(e,t,n){var s=n("kpIY");return (e,l,n)=>n?.publishDelayMs==null?s.x(e,l):s.w(e,l,n.publishDelayMs)},
+                function(e,t,n){var s=n("kpIY");return (e,l,n)=>n?.publishDelayMs==null?s.r(e,l):s.w(e,l,n.publishDelayMs)},
+                function(e,t,n){var s=n("kpIY");return [
+                  (e,l,n)=>n?.publishDelayMs==null?s.u(e,l):s.w(e,l,n.publishDelayMs),
+                  (e,l,n)=>n?.publishDelayMs==null?s.v(e,l):s.w(e,l,n.publishDelayMs)]}
+              ]){
+                delete window.__chatgptPromptSchedulerNativeProfile;
+                nativeRequire.m.Nwp9=factory;
+                const poll=()=>JSON.parse(eval(script));
+                assert.equal(poll().status,'RETRY');
+                await new Promise(resolve=>setImmediate(resolve));
+                const done=poll();
+                assert.equal(done.status,'NATIVE_PREFERENCE_FAILED');
+                assert.equal(done.diagnostics.error.message,'ATOM_WRITER_CONTRACT_CHANGED');
+                assert.equal(poll().status,done.status);
+                assert.equal(events.length+atoms.size+cookies.size,0);
+              }
             })().catch(e=>{console.error(e);process.exitCode=1;});
             """);
     }
@@ -425,6 +500,15 @@ public final class NativeProfilePreparationTest {
             global.document={readyState:'complete',querySelectorAll:s=>s.includes('script[src]')?[]:[{isConnected:true,offsetParent:{}}]};
             Object.defineProperty(globalThis,'performance',{value:{getEntriesByType:()=>[{name:'https://chatgpt.com/cdn/assets/633146.123abc.js'}]},configurable:true});
             const nativeRequire=id=>({'Kwur':{Request:env.api},'kpIY':env.atoms,'ZhRn':env.cookie,'YAwS':{flushBrowserHostStorageWrites:env.flush}}[id]);
+            delete env.atoms.write; // Browser modules expose only minified names.
+            // Dec 1: the immediate and delayed writers were u and v respectively.
+            nativeRequire.m={Nwp9:function(a,b,c){var g=c("kpIY");
+              return (a,j,c)=>c?.publishDelayMs==null?(0,g.u)(a,j):(0,g.v)(a,j,c.publishDelayMs)}};
+            {
+              const O=()=>{},b=()=>{},p=new Map(),y=env.atoms.u;
+              env.atoms.u=function(e,t){O(),b(e),p.delete(e),y(e,t,!0)};
+              env.atoms.v=()=>{throw Error('unexpected delayed publish')};
+            }
             """;
     }
 

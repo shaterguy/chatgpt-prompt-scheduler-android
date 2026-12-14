@@ -12,6 +12,10 @@ ChatGPT 웹 세션에 예약 프롬프트를 자동 전송하는 독립 Android 
 
 DEV 설치 ID는 `com.shaterguy.chatgptpromptscheduler.dev`, 버전은 `0.6.2-dev1`, versionCode는 `6002001`입니다. 기존 DEV 서명 계보로 업데이트합니다. 정식 표시명은 정식 빌드 스크립트를 적용할 때만 포함하며, DEV APK는 DEV 이름을 유지합니다.
 
+## 0.6.2-dev16 Chat·Work 모델 선택 저장 오류 수정
+
+12월 14일 ChatGPT 웹 모듈에서 기존 모델 저장 함수 이름인 `u`를 레코드 갱신 함수가 사용하면서 모델 설정 도중 실행이 중단됐습니다. 이제 웹에서 모델을 즉시 저장할 때 호출하는 함수를 확인한 후 Chat과 Work에 적용합니다. 저장 함수를 명확히 식별할 수 없으면 서버 설정을 바꾸기 전에 `ATOM_WRITER_CONTRACT_CHANGED` 오류를 남기고 중단합니다. 실행 기록의 `atomWriter` 필드에서 선택한 함수를 확인할 수 있습니다.
+
 ## 0.6.2-dev15 ChatGPT 모델 설정 파일 경로 수정
 
 12월 1일 ChatGPT 홈이 제공한 자바스크립트 29개는 모두 `/cdn/assets/startup-v2/optimized/assets/` 아래에 있었습니다. 기존 탐색기는 이 파일들을 제외했습니다. dev15는 ChatGPT의 같은 출처에서 `/cdn/assets/` 아래에 배포되는 자바스크립트를 하위 폴더까지 인식합니다.

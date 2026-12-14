@@ -114,7 +114,8 @@ final class NativeProfilePreparationScript {
                   const removesEffort=profile.mode==='chat'&&profile.effortOperation==='REMOVE'&&profile.thinking_effort===null;
                   if(typeof profile.model!=='string'||!/^[-a-zA-Z0-9_.]{1,128}$/.test(profile.model)||(!removesEffort&&!['standard','extended','min','max','ultra','xhigh','zero'].includes(profile.thinking_effort)))throw new Error('프로필 원본값이 올바르지 않습니다.');
                   const selection={slug:profile.model,thinkingEffort:profile.thinking_effort};
-                  const receipt={mode:profile.mode,model:profile.model,effort:profile.thinking_effort,strategy,serverAcknowledged:null,adapterVersion:'0.1.0-dev9'};
+                  const receipt={mode:profile.mode,model:profile.model,effort:profile.thinking_effort,strategy,serverAcknowledged:null,adapterVersion:'0.1.0-dev10'};
+                  if(env.atoms?.writer)receipt.atomWriter=env.atoms.writer;
                   const endpoint=profile.mode==='work'?'/settings/user_tpp_last_used_model_config':'/settings/user_last_used_model_config';
                   let phase='server-patch';
                   try {
@@ -138,8 +139,8 @@ final class NativeProfilePreparationScript {
                   if(strategy!=='server'){
                     phase='native-selection';
                     if(profile.mode==='chat'){
-                      env.atoms.u('chatgpt-last-selected-model-v1',selection);
-                      env.atoms.u('chatgpt-last-selected-home-model-v1',selection);
+                      env.atoms.write('chatgpt-last-selected-model-v1',selection);
+                      env.atoms.write('chatgpt-last-selected-home-model-v1',selection);
                     }else{
                       let prior={};try{prior=JSON.parse(env.cookie.a('oai-tpp-model-settings')||'{}')||{};}catch{}
                       const cookie={...prior,modelSettings:{defaultModelSlug:prior.modelSettings?.defaultModelSlug??null,lastUsedModelSlug:profile.model},thinkingEffort:profile.thinking_effort,selectionMode:'model'};
@@ -148,8 +149,8 @@ final class NativeProfilePreparationScript {
                       let stored=null;try{stored=JSON.parse(env.cookie.a('oai-tpp-model-settings')||'null');}catch{}
                       receipt.workCookieMatches=stored?.modelSettings?.lastUsedModelSlug===profile.model&&stored?.thinkingEffort===profile.thinking_effort&&stored?.selectionMode==='model';
                       if(!receipt.workCookieMatches)throw new Error('WORK_COOKIE_READBACK_MISMATCH');
-                      env.atoms.u('chatgpt-last-selected-tpp-model-v1',selection);
-                      env.atoms.u('chatgpt-work-model-picker-selection-mode-v1','model');
+                      env.atoms.write('chatgpt-last-selected-tpp-model-v1',selection);
+                      env.atoms.write('chatgpt-work-model-picker-selection-mode-v1','model');
                     }
                     phase='composer-mode';
                     await env.cookie.c('codex_composer_mode',profile.mode,{maxAge:2592000});
@@ -211,9 +212,26 @@ final class NativeProfilePreparationScript {
 
     private static String environmentFunction() {
         return """
-                // Self-contained so the exact adapter can also be embedded in Android WebView.
+                function resolveAtomWriter(factory,atoms){
+                  if(typeof factory!=='function')return null;
+                  // Follow the immediate branch of the persisted-atom caller. A letter alone
+                  // is not a contract: the old setter now accepts a record update instead.
+                  const source=Function.prototype.toString.call(factory);
+                  const binding=source.match(/([\\w$]+)\\s*=\\s*[\\w$]+\\(["']kpIY["']\\)/);
+                  if(!binding)return null;
+                  // Normalize the previous (0,g.u)(key,value) and current s.v(key,value) forms.
+                  const normalized=source.replace(/\\s+/g,'').replace(/\\(0,([\\w$]+\\.[\\w$]+)\\)/g,'$1');
+                  const branch=/([\\w$]+)\\?\\.publishDelayMs==null\\?([\\w$]+)\\.([\\w$]+)\\(([\\w$]+),([\\w$]+)\\):\\2\\.([\\w$]+)\\(\\4,\\5,\\1\\.publishDelayMs\\)/g;
+                  const calls=[...normalized.matchAll(branch)];
+                  if(calls.length!==1||calls[0][2]!==binding[1])return null;
+                  const writer=calls[0][3],delayed=calls[0][6];
+                  if(writer===delayed||!Object.hasOwn(atoms,writer)||typeof atoms[delayed]!=='function')return null;
+                  const write=atoms[writer];
+                  if(typeof write!=='function'||write.length!==2||/\\.entries\\b/.test(Function.prototype.toString.call(write)))return null;
+                  return {writer,write,f:()=>atoms.f()};
+                }
                 async function resolveNativeEnvironment(ctx,state,deadline){
-                  const trace={adapterVersion:'0.1.0-dev9',phase:'assets',modules:{},sources:[],changes:[]};
+                  const trace={adapterVersion:'0.1.0-dev10',phase:'assets',modules:{},sources:[],changes:[]};
                   const fail=(code)=>{const e=new Error(code);e.phase=trace.phase;e.diagnostics=trace;throw e;};
                   const origin=ctx.location.origin;
                   if(origin!=='https://chatgpt.com')fail('CHATGPT_ORIGIN_REQUIRED');
@@ -275,7 +293,7 @@ final class NativeProfilePreparationScript {
                   const req=imported.__webpack_require__;
                   if(typeof req!=='function')fail('WEBPACK_REQUIRE_MISSING');
                   trace.phase='module-resolution';
-                  const predicates={api:m=>m?.Request&&typeof m.Request.safePatch==='function'&&typeof m.Request.safeGet==='function',atoms:m=>['u','k','f'].every(k=>typeof m?.[k]==='function'),cookie:m=>['a','b','c'].every(k=>typeof m?.[k]==='function'),flush:m=>typeof m?.flushBrowserHostStorageWrites==='function'};
+                  const predicates={api:m=>m?.Request&&typeof m.Request.safePatch==='function'&&typeof m.Request.safeGet==='function',atoms:m=>['k','f'].every(k=>typeof m?.[k]==='function'),cookie:m=>['a','b','c'].every(k=>typeof m?.[k]==='function'),flush:m=>typeof m?.flushBrowserHostStorageWrites==='function'};
                   const legacy={api:'Kwur',atoms:'kpIY',cookie:'ZhRn',flush:'YAwS'},resolved={};
                   for(const [role,id] of Object.entries(legacy)){
                     try{const m=req(id);if(predicates[role](m)){resolved[role]=m;trace.modules[role]={id,route:'baseline',exports:Object.keys(m).slice(0,40)};}}catch{}
@@ -306,8 +324,12 @@ final class NativeProfilePreparationScript {
                   trace.cookieContract={reader:'a',rawReader:'b',writer:'c'};
                   const writerSource=Function.prototype.toString.call(resolved.cookie.c);
                   if(!writerSource.includes('setCookie')||!writerSource.includes('deleteCookie'))fail('COOKIE_WRITER_CONTRACT_CHANGED');
+                  trace.phase='atom-writer';
+                  const atoms=resolveAtomWriter(req.m?.Nwp9,resolved.atoms);
+                  if(!atoms)fail('ATOM_WRITER_CONTRACT_CHANGED');
+                  discovery.atomWriter=atoms.writer;
                   trace.phase='ready';
-                  return {origin,api,atoms:resolved.atoms,cookie:resolved.cookie,flush:resolved.flush.flushBrowserHostStorageWrites,diagnostics:trace};
+                  return {origin,api,atoms,cookie:resolved.cookie,flush:resolved.flush.flushBrowserHostStorageWrites,diagnostics:trace};
                 }
 
                 """;
